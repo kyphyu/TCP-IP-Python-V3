@@ -36,8 +36,8 @@ MOVE_RATIO = 30         # speed and acceleration of normal moves, percent (multi
 BIG_MM, BIG_DEG = 200, 60   # typed moves larger than this ask once (catches typos)
 
 FOLLOW_SPEED, FOLLOW_ACC = 60, 80   # speed and acceleration of follow moves, percent
-FOLLOW_STEP = 20        # largest follow move per camera frame, mm
-FOLLOW_GAIN = 0.6       # fraction of the error corrected per frame
+FOLLOW_STEP = 40        # largest single follow move, mm
+FOLLOW_GAIN = 0.8       # fraction of the error corrected per move
 FOLLOW_DEADBAND = 15    # errors smaller than this are ignored, pixels
 
 HERE = Path(__file__).resolve().parent
@@ -59,7 +59,7 @@ HELP = """
   POSES     save NAME    del NAME    list
   ROBOT     speed 40     drag        s (status)     on (recover + enable)     off
   CAMERA    cam          record 10 2 (10 s, 2 images/s, keeps running while you move the arm)
-  RED OBJECT             map (once per height)      follow      follow dry
+  OBJECT    map (click the object; once per height or tilt)     follow      follow dry
 
   Ctrl+C stops the arm.  Add ! to skip the table check:  z -10 !          quit
 """
@@ -438,7 +438,8 @@ def cmd_list(robot):
 
 # ---------- camera ----------
 class Camera:
-    """'with Camera() as cam' opens the webcam and always closes it again."""
+    """'with Camera() as cam' opens the webcam and always closes it again.
+    A thread keeps reading, so there are never old images waiting in a queue."""
     busy = False
 
     def __enter__(self):
@@ -447,21 +448,35 @@ class Camera:
         self.cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
         if not self.cap.isOpened():
             raise RobotError(f"cannot open camera {CAMERA_INDEX} (used by another program?)")
-        Camera.busy = True
+        Camera.busy = self.running = True
+        self.image, self.count, self.new_image = None, 0, threading.Condition()
+        self.thread = threading.Thread(target=self.keep_reading, daemon=True)
+        self.thread.start()
         return self
 
     def __exit__(self, *_):
+        self.running = False
+        self.thread.join()
         self.cap.release()
         Camera.busy = False
 
-    def frame(self, skip=0):
-        """The newest image. skip throws away old buffered ones, needed after a move."""
-        for _ in range(skip):
-            self.cap.grab()
-        ok, image = self.cap.read()
-        if not ok:
-            raise RobotError("the camera gave no image")
-        return image
+    def keep_reading(self):
+        while self.running:
+            ok, image = self.cap.read()
+            if ok:
+                with self.new_image:
+                    self.image, self.count = image, self.count + 1
+                    self.new_image.notify_all()
+            else:
+                time.sleep(0.05)
+
+    def frame(self):
+        """An image taken after this call. (The next one may already be half exposed, so take the second.)"""
+        with self.new_image:
+            wanted = self.count + 2
+            if not self.new_image.wait_for(lambda: self.count >= wanted, timeout=5):
+                raise RobotError("the camera gives no images")
+            return self.image.copy()
 
 
 def cmd_camera(robot):
@@ -486,7 +501,7 @@ def cmd_record(robot, seconds=10.0, per_second=2.0):
             with Camera() as cam:
                 for i in range(int(seconds * per_second)):
                     time.sleep(max(0, start + i / per_second - time.time()))
-                    save_image(robot, cam.frame(skip=2))
+                    save_image(robot, cam.frame())
                     count += 1
         except (RobotError, OSError) as error:
             print(f"\n  recording stopped: {error}")
@@ -498,91 +513,132 @@ def cmd_record(robot, seconds=10.0, per_second=2.0):
     print(f"  recording for {seconds:g} s. You can keep typing commands.")
 
 
-# ---------- red object ----------
-class RedFinder:
-    """A window that shows the camera image and the biggest red object, with sliders for the lighting."""
-    SLIDERS = {"sat min": (110, 255), "val min": (70, 255), "min area": (300, 5000)}
+# ---------- object: find it, map the camera, follow it ----------
+class Finder:
+    """A window that finds one coloured object. Click the object to teach its colour."""
+    MIN_AREA = 150          # smaller spots are noise, pixels
 
-    def __init__(self, title):
-        self.title = title
+    def __init__(self, title, colour=None, ignore=()):
+        self.title, self.colour, self.ignore = title, colour, ignore
+        self.last = None                            # where the object was in the previous image
+        self.clicked = None
         cv2.namedWindow(title)
-        for name, (start, top) in self.SLIDERS.items():
-            cv2.createTrackbar(name, title, start, top, lambda _: None)
+        cv2.setMouseCallback(title, self.on_mouse)
+
+    def on_mouse(self, event, x, y, *_):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            self.clicked = (x, y)
+
+    def learn(self, image):
+        """Take the colour (hue, saturation, brightness) around the clicked point."""
+        (x, y), self.clicked = self.clicked, None
+        patch = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[max(0, y - 4):y + 5, max(0, x - 4):x + 5].reshape(-1, 3)
+        self.colour = [float(v) for v in patch[np.argsort(patch[:, 1])[len(patch) // 2]]]
+        self.last = np.array([x, y], float)
+
+    def blobs(self, image):
+        """Every spot with the object's colour, as (centre, area, box)."""
+        hue, sat, val = self.colour
+        hsv = cv2.cvtColor(cv2.GaussianBlur(image, (5, 5), 0), cv2.COLOR_BGR2HSV).astype(int)
+        hue_error = np.abs((hsv[..., 0] - hue + 90) % 180 - 90)         # hue is a circle of 180 steps
+        match = (hue_error < 9) & (hsv[..., 1] > max(60, 0.55 * sat)) & (hsv[..., 2] > max(40, 0.4 * val))
+        for x, y, w, h in self.ignore:
+            match[y:y + h, x:x + w] = False
+        mask = cv2.morphologyEx(match.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))       # fill glare spots
+        _, _, stats, centres = cv2.connectedComponentsWithStats(mask)
+        return [(centre, area, box) for centre, (*box, area) in zip(centres[1:], stats[1:]) if area > self.MIN_AREA]
 
     def find(self, image):
-        """Centre of the biggest red object in pixels, or None. Draws a box around it."""
-        sat, val, min_area = (cv2.getTrackbarPos(name, self.title) for name in self.SLIDERS)
-        hsv = cv2.cvtColor(cv2.GaussianBlur(image, (5, 5), 0), cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (0, sat, val), (10, 255, 255)) | cv2.inRange(hsv, (170, sat, val), (180, 255, 255))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-        outlines, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        biggest = max(outlines, key=cv2.contourArea, default=None)
-        if biggest is None or cv2.contourArea(biggest) < max(min_area, 1):
+        """Centre of the object in pixels, or None. Prefers big spots near the previous position."""
+        if self.clicked:
+            self.learn(image)
+        if self.colour is None:
             return None
-        x, y, w, h = cv2.boundingRect(biggest)
+
+        def score(blob):
+            centre, area, _ = blob
+            return area if self.last is None else area / (1 + (np.linalg.norm(centre - self.last) / 80) ** 2)
+
+        best = max(self.blobs(image), key=score, default=None)
+        if best is None:
+            return None
+        self.last, _, (x, y, w, h) = best
         cv2.rectangle(image, (x, y), (x + w, y + h), (0, 255, 0), 2)
-        m = cv2.moments(biggest)
-        return np.array([m["m10"], m["m01"]]) / m["m00"]
+        return self.last
 
     def show(self, image, text=""):
         """Draw the window and return the key pressed ('' if none)."""
-        cv2.putText(image, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        cv2.putText(image, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 160, 0), 2)
         cv2.imshow(self.title, image)
         key = cv2.waitKey(1) & 0xFF
         return "q" if key == 27 else chr(key) if key < 128 else ""
 
     def locate(self, cam):
-        """Steady position: the median over 7 fresh images."""
-        points = [p for p in (self.find(cam.frame(skip=1)) for _ in range(7)) if p is not None]
-        if len(points) < 4:
-            raise RobotError("lost the red object. Put it nearer the image centre or adjust the sliders")
-        return np.median(points, axis=0)
+        """Steady position: the median over 5 images. Also returns all spots seen in the last one."""
+        points = []
+        for _ in range(5):
+            image = cam.frame()
+            spots = self.blobs(image)
+            if (point := self.find(image)) is not None:
+                points.append(point)
+        if len(points) < 3:
+            raise RobotError("lost the object. Put it nearer the image centre and try again")
+        return np.median(points, axis=0), spots
 
 
 def cmd_map(robot, step=20):
-    """Learn how the image moves when the arm moves: two test moves while watching the red object.
+    """Learn the object's colour and how the image moves when the arm moves (two small test moves).
     Saves the 2x2 matrix A, where  pixel shift = A @ (dx, dy in mm)."""
-    print("  Put the red object on the table in view. In the window: SPACE = start, q = cancel")
+    print("  Put the object on the table. In the window: click it, then SPACE = start, q = cancel")
     home = np.array(robot.pose())
     with Camera() as cam:
-        finder, key = RedFinder("map"), ""
-        while key != " ":
+        finder, key, seen = Finder("map"), "", None
+        while key != " " or seen is None:
             image = cam.frame()
-            seen = finder.find(image) is not None
-            key = finder.show(image, "SPACE = start" if seen else "no red object")
+            seen = finder.find(image)
+            key = finder.show(image, "click the object" if seen is None else "SPACE = start, or click again")
             if key == "q":
                 return
-        before, shifts = finder.locate(cam), []
+        before, spots = finder.locate(cam)
+        shifts = []
         for axis in (0, 1):
             target = home.copy()
             target[axis] += step
             robot.move_line(target)
             time.sleep(0.3)                         # let the arm stop shaking
             try:
-                shifts.append((finder.locate(cam) - before) / step)
+                after, spots_after = finder.locate(cam)
             finally:
                 robot.move_line(home)
+            shifts.append((after - before) / step)
+            # spots that stay put while the camera moves are parts of the robot itself
+            spots = [spot for spot in spots
+                     if any(np.linalg.norm(spot[0] - other[0]) < 5 for other in spots_after)]
     matrix = np.column_stack(shifts)
     large, small = np.linalg.svd(matrix, compute_uv=False)
-    if small < 0.4 or large / small > 1.5:          # a camera looking straight down scales x and y equally
-        raise RobotError("the mapping looks wrong (did the object move?). Not saved, try again")
+    if small < 0.4 or large / small > 1.5:          # it barely moved, or x and y do not agree
+        raise RobotError("the result looks wrong (did the object move?). Not saved, try again")
     poses = load_poses()
-    poses["_cam"] = {"A": matrix.tolist(), "z": home[2], "rz": home[5],
+    poses["_cam"] = {"A": matrix.tolist(), "pose": home.tolist(), "colour": finder.colour,
+                     "ignore": [[max(0, int(x) - 10), max(0, int(y) - 10), int(w) + 20, int(h) + 20]
+                                for _, _, (x, y, w, h) in spots],
                      "saved": datetime.now().isoformat(timespec="seconds")}
     store_poses(poses)
-    print(f"  mapped: 1 mm = {(large + small) / 2:.2f} pixels. Now try: follow dry")
+    print(f"  mapped: 1 mm = {(large + small) / 2:.2f} pixels. "
+          f"Ignoring {len(spots)} robot part(s) of the same colour. Now try: follow dry")
 
 
 def cmd_follow(robot, dry=False):
-    """Keep the red object in the middle of the image. Moves x and y only, inside the four corners."""
+    """Keep the object in the middle of the image. Moves x and y only, inside the four corners."""
     poses = load_poses()
-    if "_cam" not in poses:
+    if "colour" not in poses.get("_cam", {}):
         raise RobotError("type map first")
     cam_map, home = poses["_cam"], np.array(robot.pose())
-    turned = abs((home[5] - cam_map["rz"] + 180) % 360 - 180)
-    if abs(home[2] - cam_map["z"]) > 40 or turned > 10:
-        raise RobotError(f"map was done at z {cam_map['z']:.0f}, rz {cam_map['rz']:.0f}. "
-                         "Go back there or type map again")
+    change = np.abs(pose_change(cam_map["pose"], home))
+    if change[2] > 40 or change[3:].max() > 10:
+        raise RobotError(f"the height or angle changed since map (z {cam_map['pose'][2]:.0f}, "
+                         f"rz {cam_map['pose'][5]:.0f}). Go back there or type map again")
     if not all(f"corner{i}" in poses for i in range(1, 5)):
         raise RobotError("save corner1 to corner4 first: they are the area follow stays in")
     corners = np.array([robot.pose(poses[f"corner{i}"]["joints"])[:2] for i in range(1, 5)])
@@ -591,10 +647,10 @@ def cmd_follow(robot, dry=False):
 
     print("  following" + (" (dry run, the arm stays still)" if dry else "") + ".  q in the window or Ctrl+C = stop")
     with Camera() as cam:
-        finder, key = RedFinder("follow"), ""
+        finder, key = Finder("follow", cam_map["colour"], cam_map["ignore"]), ""
         while key != "q":
-            image = cam.frame(skip=2)
-            seen, text = finder.find(image), "no red object"
+            image = cam.frame()
+            seen, text = finder.find(image), "object not found"
             if seen is not None:
                 offset, text = np.array(image.shape[1::-1]) / 2 - seen, "centred"
                 if np.linalg.norm(offset) > FOLLOW_DEADBAND:
