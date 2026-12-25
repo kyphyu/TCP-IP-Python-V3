@@ -1,6 +1,7 @@
 """
-lab_control.py (v4) - a hands-on console for the Dobot CR3 (V3 controller).
+lab_control.py (v5) - a hands-on console for the Dobot CR3 (V3 controller).
 v4: probe-tip tool (TCP), floor checked along the WHOLE path (not just the destination), swing command.
+v5: red object following: mapcam (teach image-to-robot mapping) and follow (keep the object centred).
 
 Setup (once):
   1. Download Dobot-Arm/TCP-IP-Python-V3 and put THIS file in the same folder as dobot_api.py.
@@ -27,8 +28,8 @@ import time
 from datetime import datetime
 
 ROBOT_IP = "192.168.5.1"   # confirm with the lead
-CAMERA_INDEX = 1           # 1 = the Logitech on the robot (found with camtest.py); 0 = laptop webcam
-SPEED_CAP = 20             # the global speed can never be set above this
+CAMERA_INDEX = 0           # 1 = the Logitech on the robot (found with camtest.py); 0 = laptop webcam
+SPEED_CAP = 50             # the global speed can never be set above this
 MOVE_RATIO = 30            # per-move speed/accel ratio sent WITH every move (percent)
 MAX_MM = 20                # biggest single nudge, in mm
 MAX_DEG = 10               # biggest single nudge, in degrees
@@ -1237,6 +1238,386 @@ def cmd_envelope(arm):
     print(f"   stored: {arm.radius:g} mm")
 
 
+# ---------- red object: find it, map the camera to the robot, follow it ----------
+FOLLOW_RATIO = 60              # per-move speed/accel ratio (percent) for follow moves; real speed also scales with the global speed
+FOLLOW_STEP_MM = 20            # STEP CAP: the biggest single move follow may make per cycle
+FOLLOW_GAIN = 0.6              # fraction of the measured error corrected per cycle (below 1 = no overshoot)
+FOLLOW_DEADBAND_PX = 15        # errors smaller than this are ignored (no jitter)
+FOLLOW_BOX_INSET = 0           # mm kept inside the rectangle of the four saved corners
+FOLLOW_MIN_ABOVE_FLOOR = 120   # the tip must hover at least this far above the stored floor
+FOLLOW_LOST_S = 15             # stop following when the object has been gone this long
+MAP_STEP_MM = 20               # size of the two test moves in mapcam
+RED_DEFAULTS = (110, 70, 300)  # saturation min, value min, min blob area (pixels)
+FOLLOW_TARGET_PX = None        # None = centre of the image. Later: the pixel where the probe tip appears.
+
+
+def find_red(cv2, frame, sat_min, val_min, min_area):
+    """Red blobs in a BGR frame, biggest first. Each: dict(x, y, w, h, cx, cy, area). Also returns the mask."""
+    import numpy as np
+    blur = cv2.GaussianBlur(frame, (5, 5), 0)
+    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+    low = cv2.inRange(hsv, (0, sat_min, val_min), (10, 255, 255))
+    high = cv2.inRange(hsv, (170, sat_min, val_min), (180, 255, 255))   # red wraps around the hue circle
+    mask = cv2.bitwise_or(low, high)
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    found = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        m = cv2.moments(c)
+        found.append(dict(x=x, y=y, w=w, h=h, cx=m["m10"] / m["m00"], cy=m["m01"] / m["m00"], area=area))
+    found.sort(key=lambda o: -o["area"])
+    return found, mask
+
+
+# --- the maths, kept free of robot and camera so it can be tested alone ---
+def solve_map(c0, c1, c2, step):
+    """How the object moves in the image per mm of camera motion.
+    c0 = object pixel before; c1 = after the camera moved +x by 'step' mm; c2 = after +y by 'step' mm.
+    Returns A = [[a, b], [c, d]] with:  pixel change = A * (camera dx, dy)."""
+    return [[(c1[0] - c0[0]) / step, (c2[0] - c0[0]) / step],
+            [(c1[1] - c0[1]) / step, (c2[1] - c0[1]) / step]]
+
+
+def map_problems(A):
+    """Reasons not to trust a mapping. For a camera looking straight down, A is a scaled rotation
+    (maybe mirrored): both columns the same length and at right angles."""
+    (a, b), (c, d) = A
+    s1, s2 = math.hypot(a, c), math.hypot(b, d)
+    probs = []
+    if min(s1, s2) < 0.4:
+        probs.append(f"the object barely moved in the image ({s1:.2f} and {s2:.2f} px per mm): "
+                     "use a bigger test move, or hover lower")
+        return probs
+    if not 0.7 <= s1 / s2 <= 1.43:
+        probs.append(f"x and y give different image scales ({s1:.2f} vs {s2:.2f} px per mm)")
+    if abs(a * d - b * c) < 0.6 * s1 * s2:
+        probs.append("x and y moves are not at right angles in the image")
+    return probs
+
+
+def px_to_mm(A, e):
+    """Camera move (mm, base frame x and y) that shifts the object by e pixels in the image."""
+    (a, b), (c, d) = A
+    det = a * d - b * c
+    return (d * e[0] - b * e[1]) / det, (-c * e[0] + a * e[1]) / det
+
+
+def follow_step(A, obj, target, gain=FOLLOW_GAIN, deadband=FOLLOW_DEADBAND_PX, cap=FOLLOW_STEP_MM):
+    """One control decision. obj and target are pixels. Returns (dx, dy) in mm for the camera to move."""
+    e = (target[0] - obj[0], target[1] - obj[1])
+    if math.hypot(e[0], e[1]) < deadband:
+        return 0.0, 0.0
+    mx, my = px_to_mm(A, e)
+    mx, my = mx * gain, my * gain
+    n = math.hypot(mx, my)
+    if n > cap:
+        mx, my = mx * cap / n, my * cap / n
+    return mx, my
+
+
+def table_box(poses):
+    """(xmin, xmax, ymin, ymax) of the four saved corners, pulled in by FOLLOW_BOX_INSET. None if a corner is missing."""
+    xs, ys = [], []
+    for n in ("corner1", "corner2", "corner3", "corner4"):
+        p = poses.get(n)
+        if p and "pose" in p:
+            xs.append(p["pose"][0])
+            ys.append(p["pose"][1])
+    if len(xs) < 4:
+        return None
+    i = FOLLOW_BOX_INSET
+    return min(xs) + i, max(xs) - i, min(ys) + i, max(ys) - i
+
+
+def clamp_to_box(box, x, y):
+    return min(max(x, box[0]), box[1]), min(max(y, box[2]), box[3])
+
+
+# --- camera helpers ---
+def red_window(cv2, title):
+    cv2.namedWindow(title)
+    for name, start, top in (("sat min", RED_DEFAULTS[0], 255), ("val min", RED_DEFAULTS[1], 255),
+                             ("min area", RED_DEFAULTS[2], 5000)):
+        cv2.createTrackbar(name, title, start, top, lambda v: None)
+
+
+def red_params(cv2, title):
+    return tuple(cv2.getTrackbarPos(n, title) for n in ("sat min", "val min", "min area"))
+
+
+def fresh_frame(cap, flush=3):
+    """The newest frame: the camera keeps a few old ones buffered while the arm moves."""
+    for _ in range(flush):
+        cap.grab()
+    return cap.read()
+
+
+def measure_object(cv2, cap, title, n=7):
+    """Median pixel position of the biggest red blob over n fresh frames, or None if it was not seen reliably."""
+    import statistics
+    pts = []
+    for _ in range(n):
+        ok, frame = fresh_frame(cap, 1)
+        if not ok:
+            continue
+        objs, _ = find_red(cv2, frame, *red_params(cv2, title))
+        if objs:
+            pts.append((objs[0]["cx"], objs[0]["cy"]))
+        cv2.waitKey(1)
+    if len(pts) < n // 2 + 1:
+        return None
+    return (statistics.median(p[0] for p in pts), statistics.median(p[1] for p in pts))
+
+
+# --- one small safe move ---
+def servo_move(arm, cur, target, limit, ratio):
+    """One small straight-line move of the active tool to target (x y z rx ry rz).
+    Cheap checks first (reachable, no wrist singularity, no big joint change, above the floor), then MovL and wait.
+    Returns (True, "") or (False, reason). Nothing is sent when it is False."""
+    q = ik(arm, target, cur["joints"])
+    if q is None:
+        return False, "the controller cannot reach that point"
+    if abs(q[4]) < J5_MIN:
+        return False, f"J5 would be {q[4]:.0f} deg (wrist singularity)"
+    if max(abs(a - b) for a, b in zip(q, cur["joints"])) > 15:
+        return False, "the arm would have to change its joints by more than 15 deg"
+    if limit is not None and target[2] - envelope_drop(arm, q) < limit - 0.5:
+        return False, "it would go below the floor limit"
+    cmd = ("MovL(" + ",".join(f"{v:.4f}" for v in target)
+           + f",User=0,Tool={arm.tool},SpeedL={ratio},AccL={ratio})")
+    reply = arm.move.sendRecvMsg(cmd)
+    if not _robot_moved_ok(reply):
+        return False, f"the robot did not accept the move (reply: {str(reply).strip() or 'nothing'})"
+    arm.move.Sync()
+    settle(arm, 10)
+    return True, ""
+
+
+def hover_problems(arm, cur, lim, poses):
+    """Everything that must be true before mapcam or follow may move the arm. Returns (problems, box)."""
+    probs = []
+    if arm.tool == 0:
+        probs.append("the tip tool is not active (run: tool)")
+    box = table_box(poses)
+    if box is None:
+        probs.append("save all four corners first (corner1 to corner4): they define the area follow may use")
+    if lim is None:
+        probs.append("no floor is stored (run: floor)")
+    else:
+        above = cur["pose"][2] - (lim - FLOOR_MARGIN)
+        if above < FOLLOW_MIN_ABOVE_FLOOR:
+            probs.append(f"the tip is only {above:.0f} mm above the floor; hover at least {FOLLOW_MIN_ABOVE_FLOOR} mm "
+                         "above it (nudge z up, or goxyz)")
+    tilt = tilt_deg(arm, cur["joints"])
+    if tilt > 5:
+        probs.append(f"the probe is tilted {tilt:.0f} deg; it must point straight down (within 5 deg)")
+    if box is not None:
+        x, y = cur["pose"][0], cur["pose"][1]
+        if not (box[0] <= x <= box[1] and box[2] <= y <= box[3]):
+            probs.append(f"the tip (x {x:.0f}, y {y:.0f}) is outside the table area x {box[0]:.0f}..{box[1]:.0f}, "
+                         f"y {box[2]:.0f}..{box[3]:.0f}")
+    return probs, box
+
+
+def cmd_mapcam(arm):
+    """Teach the script how the image relates to the robot: two small test moves, watching the red object."""
+    cur = ready_for_motion(arm)
+    if cur is None:
+        return
+    poses = load_poses()
+    lim, msg = floor_limit(arm, poses)
+    if msg:
+        print("   REFUSED:", msg)
+        return
+    probs, box = hover_problems(arm, cur, lim, poses)
+    if probs:
+        for pr in probs:
+            print("   REFUSED:", pr)
+        return
+    d = MAP_STEP_MM
+    p0 = list(cur["pose"])
+    for dx, dy in ((d, 0), (0, d)):
+        if not (box[0] <= p0[0] + dx <= box[1] and box[2] <= p0[1] + dy <= box[3]):
+            print("   REFUSED: the test move would leave the table area. Move the arm nearer the middle.")
+            return
+    cv2, cap = open_camera()
+    if cap is None:
+        return
+    title = "mapcam"
+    red_window(cv2, title)
+    try:
+        print("   Put the red object on the table where the camera sees it, away from the image edge.")
+        print("   In the preview window: SPACE when the object is boxed, q to cancel. Use the sliders if needed.")
+        while True:
+            ok, frame = fresh_frame(cap, 1)
+            if not ok:
+                print("   camera gave no frame")
+                return
+            objs, mask = find_red(cv2, frame, *red_params(cv2, title))
+            view = frame.copy()
+            for o in objs[:1]:
+                cv2.rectangle(view, (o["x"], o["y"]), (o["x"] + o["w"], o["y"] + o["h"]), (0, 255, 0), 2)
+            cv2.imshow(title, view)
+            key = cv2.waitKey(30) & 0xFF
+            if key == ord("q"):
+                return
+            if key == 32 and objs:
+                break
+        c0 = measure_object(cv2, cap, title)
+        if c0 is None:
+            print("   The object was not seen reliably. Improve the lighting or the sliders and try again.")
+            return
+        print(f"   object at pixel ({c0[0]:.0f}, {c0[1]:.0f}). The arm will now move {d} mm in +x, back, {d} mm in +y, back.")
+        if input("   Hands clear and e-stop in reach? Type y to send: ").strip().lower() != "y":
+            return
+        results = []
+        for dx, dy, label in ((d, 0, "+x"), (0, d, "+y")):
+            tgt = [p0[0] + dx, p0[1] + dy] + p0[2:]
+            ok, why = servo_move(arm, arm.state(), tgt, lim, FOLLOW_RATIO)
+            if not ok:
+                print("   REFUSED:", why)
+                break
+            c = measure_object(cv2, cap, title)
+            back_ok, why2 = servo_move(arm, arm.state(), p0, lim, FOLLOW_RATIO)
+            if not back_ok:
+                print("   WARNING: could not return to the start:", why2)
+                return
+            if c is None:
+                print(f"   The object was lost during the {label} move (out of view?). Try again nearer the image centre.")
+                return
+            print(f"   after {label} {d} mm the object was at pixel ({c[0]:.0f}, {c[1]:.0f})")
+            results.append(c)
+        if len(results) < 2:
+            return
+        A = solve_map(c0, results[0], results[1], d)
+        for pr in map_problems(A):
+            print("   WARNING:", pr)
+        bad = bool(map_problems(A))
+        print(f"   mapping: a camera move of 1 mm in x shifts the object by ({A[0][0]:+.2f}, {A[1][0]:+.2f}) px; "
+              f"in y by ({A[0][1]:+.2f}, {A[1][1]:+.2f}) px")
+        if bad and input("   Save it anyway? (y/n): ").strip().lower() != "y":
+            return
+        poses = load_poses()
+        poses["_cam"] = {"A": A, "z": p0[2], "rz": p0[5], "step_mm": d,
+                         "image": [int(frame.shape[1]), int(frame.shape[0])],
+                         "saved": datetime.now().isoformat(timespec="seconds")}
+        store_poses(poses)
+        print("   saved. Next: follow (start with the dry run).")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        cv2.waitKey(1)
+
+
+def cmd_follow(arm):
+    """Keep the red object in the middle of the image by moving the arm sideways (x and y only, height fixed)."""
+    cur = ready_for_motion(arm)
+    if cur is None:
+        return
+    poses = load_poses()
+    cam = poses.get("_cam")
+    if not cam:
+        print("   REFUSED: run mapcam first (it teaches the script how the image relates to the robot).")
+        return
+    lim, msg = floor_limit(arm, poses)
+    if msg:
+        print("   REFUSED:", msg)
+        return
+    probs, box = hover_problems(arm, cur, lim, poses)
+    if abs(cur["pose"][2] - cam["z"]) > 40:
+        probs.append(f"mapcam was done at z = {cam['z']:.0f} mm and the tip is at {cur['pose'][2]:.0f}: run mapcam again here")
+    rz_diff = abs((cur["pose"][5] - cam["rz"] + 180) % 360 - 180)
+    if rz_diff > 10:
+        probs.append(f"the tool is turned {rz_diff:.0f} deg from where mapcam was done: run mapcam again")
+    if probs:
+        for pr in probs:
+            print("   REFUSED:", pr)
+        return
+    A = cam["A"]
+    dry = input("   Dry run (show the moves, send nothing)? (y/n) [y]: ").strip().lower() != "n"
+    print(f"   step cap {FOLLOW_STEP_MM} mm per cycle, gain {FOLLOW_GAIN}, deadband {FOLLOW_DEADBAND_PX} px, "
+          f"height fixed at z = {cur['pose'][2]:.0f}")
+    print(f"   area: x {box[0]:.0f}..{box[1]:.0f}, y {box[2]:.0f}..{box[3]:.0f}.  Stop: q or Esc in the window, or Ctrl+C.")
+    if not dry:
+        print(f"   Real moves: speed {arm.speed}% global x {FOLLOW_RATIO}% per move.")
+        if input("   Hands clear and e-stop in reach? Type y to start: ").strip().lower() != "y":
+            return
+    cv2, cap = open_camera()
+    if cap is None:
+        return
+    title = "follow (q or Esc = stop)"
+    red_window(cv2, title)
+    anchor = list(cur["pose"])          # z and the three angles stay exactly as they are now
+    lost_since = None
+    cycles = 0
+    try:
+        while True:
+            ok, frame = fresh_frame(cap)
+            if not ok:
+                print("   camera gave no frame")
+                break
+            h, w = frame.shape[:2]
+            target_px = FOLLOW_TARGET_PX or (w / 2, h / 2)
+            objs, mask = find_red(cv2, frame, *red_params(cv2, title))
+            view = frame.copy()
+            cv2.drawMarker(view, (int(target_px[0]), int(target_px[1])), (255, 255, 255), cv2.MARKER_CROSS, 30, 1)
+            status = ""
+            if objs:
+                lost_since = None
+                o = objs[0]
+                cv2.rectangle(view, (o["x"], o["y"]), (o["x"] + o["w"], o["y"] + o["h"]), (0, 255, 0), 2)
+                dx, dy = follow_step(A, (o["cx"], o["cy"]), target_px)
+                if dx == 0.0 and dy == 0.0:
+                    status = "centred"
+                else:
+                    now = arm.state()
+                    if now is None:
+                        status = "no robot state"
+                    else:
+                        nx, ny = clamp_to_box(box, now["pose"][0] + dx, now["pose"][1] + dy)
+                        moved = math.hypot(nx - now["pose"][0], ny - now["pose"][1])
+                        if moved < 1.0:
+                            status = "at the edge of the table area"
+                        else:
+                            tgt = [nx, ny] + anchor[2:]
+                            if dry:
+                                status = f"would move ({nx - now['pose'][0]:+.1f}, {ny - now['pose'][1]:+.1f}) mm"
+                            else:
+                                done, why = servo_move(arm, now, tgt, lim, FOLLOW_RATIO)
+                                status = (f"moved ({nx - now['pose'][0]:+.1f}, {ny - now['pose'][1]:+.1f}) mm"
+                                          if done else f"step refused: {why}")
+                print(f"   object ({o['cx']:.0f}, {o['cy']:.0f}) px  ->  {status}")
+            else:
+                if lost_since is None:
+                    lost_since = time.time()
+                    print("   object lost: holding still")
+                elif time.time() - lost_since > FOLLOW_LOST_S:
+                    print(f"   object gone for {FOLLOW_LOST_S} s: stopping")
+                    break
+            cv2.putText(view, ("DRY RUN " if dry else "") + (status or "lost"), (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.imshow(title, view)
+            key = cv2.waitKey(1) & 0xFF
+            cycles += 1
+            if key in (ord("q"), 27):
+                break
+    except KeyboardInterrupt:
+        print("\n   interrupted")
+        if not dry:
+            cmd_stop(arm)
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        cv2.waitKey(1)
+    print(f"   follow ended after {cycles} cycles")
+
+
 # ---------- menu ----------
 HELP = """
   status   what is the robot doing, where is it (reads two ways)
@@ -1261,6 +1642,8 @@ HELP = """
   tool     tell the controller where the probe tip is (do this first)
   envelope how far the camera/frame sticks out sideways (for tilt safety)
   swing    turn the whole arm around the base at constant height (for the right-hand corners)
+  mapcam   teach the script how the camera image relates to the robot (red object on the table)
+  follow   keep the red object centred in the image by moving the arm (dry run first)
   stop     stop the arm and clear the queue
   estop    software emergency stop
   disable  disable the robot
@@ -1269,7 +1652,7 @@ HELP = """
 """
 COMMANDS = {"status": cmd_status, "reconnect": cmd_reconnect, "power": cmd_power, "clear": cmd_clear, "enable": cmd_enable,
             "speed": cmd_speed, "nudge": cmd_nudge, "watch": cmd_watch, "drag": cmd_drag,
-            "cam": cmd_camera, "record": cmd_record, "sweep": cmd_sweep, "verify": cmd_verify, "save": cmd_save, "poses": cmd_poses, "go": cmd_go, "goxyz": cmd_goxyz, "gojoints": cmd_gojoints, "floor": cmd_floor, "tool": cmd_tool, "envelope": cmd_envelope, "swing": cmd_swing, "stop": cmd_stop, "estop": cmd_estop,
+            "cam": cmd_camera, "record": cmd_record, "sweep": cmd_sweep, "verify": cmd_verify, "save": cmd_save, "poses": cmd_poses, "go": cmd_go, "goxyz": cmd_goxyz, "gojoints": cmd_gojoints, "floor": cmd_floor, "tool": cmd_tool, "envelope": cmd_envelope, "swing": cmd_swing, "mapcam": cmd_mapcam, "follow": cmd_follow, "stop": cmd_stop, "estop": cmd_estop,
             "disable": cmd_disable}
 
 
