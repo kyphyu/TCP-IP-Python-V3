@@ -28,7 +28,7 @@ import time
 from datetime import datetime
 
 ROBOT_IP = "192.168.5.1"   # confirm with the lead
-CAMERA_INDEX = 0           # 1 = the Logitech on the robot (found with camtest.py); 0 = laptop webcam
+CAMERA_INDEX = 0           # find the right index with camtest.py
 SPEED_CAP = 50             # the global speed can never be set above this
 MOVE_RATIO = 30            # per-move speed/accel ratio sent WITH every move (percent)
 MAX_MM = 20                # biggest single nudge, in mm
@@ -1241,9 +1241,10 @@ def cmd_envelope(arm):
 # ---------- red object: find it, map the camera to the robot, follow it ----------
 FOLLOW_RATIO = 60              # per-move speed/accel ratio (percent) for follow moves; real speed also scales with the global speed
 FOLLOW_STEP_MM = 20            # STEP CAP: the biggest single move follow may make per cycle
+FOLLOW_ACC = 80                # acceleration ratio (percent) for follow moves: short, snappy steps
 FOLLOW_GAIN = 0.6              # fraction of the measured error corrected per cycle (below 1 = no overshoot)
 FOLLOW_DEADBAND_PX = 15        # errors smaller than this are ignored (no jitter)
-FOLLOW_BOX_INSET = 0           # mm kept inside the rectangle of the four saved corners
+FOLLOW_BOX_INSET = 0           # mm kept inside the rectangle of the four saved corners (0 = the corners themselves)
 FOLLOW_MIN_ABOVE_FLOOR = 120   # the tip must hover at least this far above the stored floor
 FOLLOW_LOST_S = 15             # stop following when the object has been gone this long
 MAP_STEP_MM = 20               # size of the two test moves in mapcam
@@ -1376,7 +1377,7 @@ def measure_object(cv2, cap, title, n=7):
 
 
 # --- one small safe move ---
-def servo_move(arm, cur, target, limit, ratio):
+def servo_move(arm, cur, target, limit, ratio, acc=None, wait_settle=True):
     """One small straight-line move of the active tool to target (x y z rx ry rz).
     Cheap checks first (reachable, no wrist singularity, no big joint change, above the floor), then MovL and wait.
     Returns (True, "") or (False, reason). Nothing is sent when it is False."""
@@ -1390,12 +1391,13 @@ def servo_move(arm, cur, target, limit, ratio):
     if limit is not None and target[2] - envelope_drop(arm, q) < limit - 0.5:
         return False, "it would go below the floor limit"
     cmd = ("MovL(" + ",".join(f"{v:.4f}" for v in target)
-           + f",User=0,Tool={arm.tool},SpeedL={ratio},AccL={ratio})")
+           + f",User=0,Tool={arm.tool},SpeedL={ratio},AccL={acc or ratio})")
     reply = arm.move.sendRecvMsg(cmd)
     if not _robot_moved_ok(reply):
         return False, f"the robot did not accept the move (reply: {str(reply).strip() or 'nothing'})"
     arm.move.Sync()
-    settle(arm, 10)
+    if wait_settle:        # follow skips this: the 0.3 s pause and the state polling only add dead time
+        settle(arm, 10)
     return True, ""
 
 
@@ -1558,7 +1560,7 @@ def cmd_follow(arm):
     cycles = 0
     try:
         while True:
-            ok, frame = fresh_frame(cap)
+            ok, frame = fresh_frame(cap, 2)
             if not ok:
                 print("   camera gave no frame")
                 break
@@ -1589,7 +1591,7 @@ def cmd_follow(arm):
                             if dry:
                                 status = f"would move ({nx - now['pose'][0]:+.1f}, {ny - now['pose'][1]:+.1f}) mm"
                             else:
-                                done, why = servo_move(arm, now, tgt, lim, FOLLOW_RATIO)
+                                done, why = servo_move(arm, now, tgt, lim, FOLLOW_RATIO, FOLLOW_ACC, wait_settle=False)
                                 status = (f"moved ({nx - now['pose'][0]:+.1f}, {ny - now['pose'][1]:+.1f}) mm"
                                           if done else f"step refused: {why}")
                 print(f"   object ({o['cx']:.0f}, {o['cy']:.0f}) px  ->  {status}")
