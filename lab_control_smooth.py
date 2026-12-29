@@ -1,31 +1,33 @@
 """
 lab_control_smooth.py
----------------------
-Prototype: smooth live camera + object-following for the Dobot CR3.
+---------------------------
+Self-contained smooth camera + ServoP streaming follow for the Dobot CR3.
 
 Architecture
 ------------
-* Camera thread  : threaded reader (latest-wins frame), half-res colour detect,
-  alpha-beta tracker with latency lead, draws overlay. Never blocks.
-* Control thread : reads latest target from a thread-safe slot, clamps step,
-  deadband, corner box and table clearance, then sends MovL at an
-  error-dependent speed (far = fast, near = slow). Runs independently of the
-  camera so the feed stays fluid while the arm moves.
+* Camera thread  : threaded reader, latest-wins frame, half-res colour detect,
+  MJPG + locked exposure (no choppy feed).
+* Control thread : ServoP streaming loop at ~20 Hz. Reads latest target from a
+  thread-safe slot, computes an error-dependent step (far = fast, near = slow),
+  clamps to corner box + table clearance, and sends ServoP(x,y,z,a,b,c) so the
+  controller blends motion continuously. Never blocks the video feed.
 * Main thread    : display + keys.
 
-Safety
-------
-* table clearance (reused from lab_control_concise)
-* corner-box clamp (corner1..corner4)
-* max step per cycle (FOLLOW_STEP)
-* deadband (FOLLOW_DEADBAND px)
-* object-lost timeout
-* dry-run mode (no robot motion) — starts dry by default
-* Ctrl+C stops the arm
+No mapping required: tune MM_PER_PIXEL live with + / -.
 
-Run:  python lab_control_smooth.py
-Prereqs: robot already on & enabled (run: on in lab_control_concise),
-         camera mapped (run: map), corners saved.
+Controls
+--------
+  click object   = teach colour
+  q / Esc        = quit
+  s              = save snapshot
+  r              = reset tracker + colour
+  d              = toggle dry / live (starts dry)
+  c              = recenter home to current pose
+  + / -          = adjust mm-per-pixel scale live
+
+Signs
+-----
+Flip X_SIGN / Y_SIGN at the top if the arm chases the wrong direction.
 """
 
 import csv
@@ -35,66 +37,70 @@ import math
 import threading
 import time
 from collections import deque
-from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-# reuse the robot comms layer from the concise file
+# ---------- robot layer (module import only; this script runs standalone) ----------
 from lab_control_concise import (
-    Robot, RobotError, Refused,
-    rotation, pose_change, heights, check_table, numbers, show,
-    AXES, TABLE_Z, CLEARANCE, WIDE_RADIUS, WIDE_LENGTH,
-    MOVE_RATIO, BIG_MM, BIG_DEG,
-    FOLLOW_SPEED, FOLLOW_ACC, FOLLOW_STEP, FOLLOW_GAIN, FOLLOW_DEADBAND,
-    POSES_FILE, load_poses, store_poses, HERE, ROBOT_IP, CAMERA_INDEX, TOOL, LOAD_KG, START_SPEED,
-    Port,
+    Robot,
+    RobotError,
+    Refused,
+    check_table,
+    numbers,
+    TOOL,
+    POSES_FILE,
+    load_poses,
+    CAMERA_INDEX,
 )
 
-log = logging.getLogger("smooth")
+log = logging.getLogger("smooth_servo")
 
-# ---------------- tuning ----------------
-DETECT_SCALE = 0.5          # detect on 320x240, scale centres back up
-MIN_AREA_SMALL = 40         # blob area in small-res pixels (~150 at full res)
-ALPHA = 0.6                 # tracker position gain
-BETA = 0.15                 # tracker velocity gain
-PREDICT_TAU = 0.08          # seconds to lead the object (camera + command latency)
-PX_PER_MM_OVERRIDE = None   # set to override scale estimated from _cam["A"]
+# ---------- tuning ----------
+DETECT_SCALE = 0.5
+MIN_AREA_SMALL = 40
+ALPHA = 0.6
+BETA = 0.15
+PREDICT_TAU = 0.08            # seconds to lead the object
+DEFAULT_MM_PER_PIXEL = 0.35   # tune live with + / -
+FOLLOW_DEADBAND_PX = 15
+CYCLE_TIME = 0.05             # ServoP stream period (~20 Hz)
+V_MAX_MM_S = 150.0            # max approach speed (mm/s)
+V_MIN_MM_S = 8.0              # creep speed when close
+SPEED_D0 = 40.0               # mm for tanh shaping
+MAX_STEP_PER_CYCLE = 12.0     # hard safety cap per stream tick (mm)
+STALE_TARGET_S = 0.5
+LOST_TIMEOUT_S = 2.0
+CAM_W, CAM_H, CAM_FPS = 640, 480, 30
 
-SPEED_MIN = 15              # min SpeedL % when very close
-SPEED_MAX = 80              # max SpeedL % when far away
-SPEED_D0 = 40.0             # mm at which speed is ~63% of max (tanh)
-CYCLE_TIME = 0.05           # control-thread cycle (~20 Hz)
-MIN_SEND_INTERVAL = 0.02    # don't flood the controller
-STALE_TARGET_S = 0.5        # ignore targets older than this
-LOST_TIMEOUT_S = 2.0        # stop moving if object unseen this long
+# Flip these to -1 if the arm chases the wrong direction in x / y
+X_SIGN = 1.0
+Y_SIGN = 1.0
 
-# ---------------- command slot (thread safe, latest-wins) ----------------
+# ---------- command slot (thread-safe, latest-wins) ----------
 class CommandSlot:
     def __init__(self):
         self._lock = threading.Lock()
         self._target = None   # np.array([x, y]) or None
-        self._speed = 0.0
         self._ts = 0.0
 
-    def put(self, target, speed):
+    def put(self, target):
         with self._lock:
             self._target = None if target is None else np.array(target, float).copy()
-            self._speed = float(speed)
             self._ts = time.perf_counter()
 
     def get(self):
         with self._lock:
             if self._target is None:
-                return None, 0.0, 0.0
-            return self._target.copy(), self._speed, self._ts
+                return None, 0.0
+            return self._target.copy(), self._ts
 
     def clear(self):
         with self._lock:
             self._target = None
 
-# ---------------- camera ----------------
+# ---------- camera ----------
 class Cam:
     def __init__(self, index, w, h, fps):
         self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
@@ -147,7 +153,7 @@ class Cam:
             self._thread.join()
         self.cap.release()
 
-# ---------------- colour finder ----------------
+# ---------- colour finder ----------
 class ColourFinder:
     def __init__(self):
         self.hsv = None
@@ -204,7 +210,7 @@ class ColourFinder:
             self.last_xy = np.array(best[:2], float)
         return best  # (cx, cy, area) full-res pixels, or None
 
-# ---------------- alpha-beta tracker ----------------
+# ---------- alpha-beta tracker ----------
 class AlphaBetaTracker:
     def __init__(self, alpha=ALPHA, beta=BETA):
         self.alpha = alpha
@@ -219,7 +225,6 @@ class AlphaBetaTracker:
             self.pos = meas.copy()
             self._t = t
             return self.pos.copy(), self.vel.copy()
-
         dt = max(1e-3, t - self._t)
         pred = self.pos + self.vel * dt
         resid = meas - pred
@@ -233,17 +238,10 @@ class AlphaBetaTracker:
             return None
         return self.pos + self.vel * tau
 
-# ---------------- helpers ----------------
-def speed_ramp(d_mm):
-    """mm -> SpeedL percent. tanh: slow near target, fast far away."""
-    return SPEED_MIN + (SPEED_MAX - SPEED_MIN) * math.tanh(d_mm / SPEED_D0)
-
-def estimate_px_per_mm(cam_map):
-    if PX_PER_MM_OVERRIDE is not None:
-        return PX_PER_MM_OVERRIDE
-    A = np.array(cam_map["A"], float)
-    s = np.linalg.svd(A, compute_uv=False)
-    return float(s.mean())
+# ---------- helpers ----------
+def speed_ramp_mm_s(d_mm):
+    """tanh ramp: far = fast, near = slow (mm/s)"""
+    return V_MIN_MM_S + (V_MAX_MM_S - V_MIN_MM_S) * math.tanh(d_mm / SPEED_D0)
 
 def draw_cross(img, c, color, size=12, thickness=2):
     x, y = int(c[0]), int(c[1])
@@ -253,28 +251,46 @@ def draw_cross(img, c, color, size=12, thickness=2):
 def put_text(img, text, org, color=(0, 255, 0), scale=0.6, thickness=2):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
-# ---------------- control thread ----------------
-def control_loop(robot, slot, px_per_mm, low, high, tool_length, dry, stop_event):
-    """Reads latest target and sends smooth MovL commands. Runs in its own thread."""
+# ---------- ServoP streaming control thread ----------
+def servo_stream_loop(robot, slot, mm_per_px, low, high, tool_length, dry, stop_event):
+    """Continuous Cartesian streaming loop. Sends ServoP every CYCLE_TIME."""
     last_send = 0.0
     lost_since = None
+    stream_mode = "HOLD"
 
-    log.info("control loop started (dry=%s)", dry)
+    log.info("servo stream loop started (dry=%s)", dry)
     while not stop_event.is_set():
-        target_xy, speed, ts = slot.get()
+        target_xy, ts = slot.get()
         now = time.perf_counter()
 
-        if target_xy is None or (now - ts) > STALE_TARGET_S:
+        # --- determine if we have a fresh target ---
+        fresh = target_xy is not None and (now - ts) <= STALE_TARGET_S
+        if not fresh:
             if target_xy is None and lost_since is None:
                 lost_since = now
             elif target_xy is None and lost_since is not None and now - lost_since > LOST_TIMEOUT_S:
-                log.info("object lost too long, holding")
+                if stream_mode != "LOST":
+                    log.info("object lost too long, holding last pose")
+                    stream_mode = "LOST"
             time.sleep(0.01)
+            # still pump a hold pose so the controller doesn't starve
+            try:
+                if robot.mode() == 5:
+                    cur = np.array(robot.pose())
+                    if not dry:
+                        cmd = f"ServoP({numbers(cur)})"
+                        code, _ = robot.motion.send(cmd)
+                        if code != "0":
+                            log.warning("hold ServoP rejected: %s", code)
+            except Exception:
+                pass
             continue
-        lost_since = None  # object seen
+        lost_since = None
+        stream_mode = "TRACK"
 
-        if now - last_send < MIN_SEND_INTERVAL:
-            time.sleep(0.005)
+        # --- cycle timing guard ---
+        if now - last_send < CYCLE_TIME:
+            time.sleep(0.002)
             continue
 
         try:
@@ -287,23 +303,36 @@ def control_loop(robot, slot, px_per_mm, low, high, tool_length, dry, stop_event
             dy = target_xy[1] - cur[1]
             dist = math.hypot(dx, dy)
 
-            deadband_mm = FOLLOW_DEADBAND / px_per_mm
+            deadband_mm = FOLLOW_DEADBAND_PX * mm_per_px
             if dist < deadband_mm:
+                # hold in place (still stream current pose)
+                if not dry:
+                    cmd = f"ServoP({numbers(cur)})"
+                    code, _ = robot.motion.send(cmd)
+                    if code != "0":
+                        log.warning("hold ServoP rejected: %s", code)
+                last_send = now
                 continue
 
-            if dist > FOLLOW_STEP:
-                sc = FOLLOW_STEP / dist
-                dx *= sc; dy *= sc
-                dist = FOLLOW_STEP
+            # desired velocity from distance ramp
+            v = speed_ramp_mm_s(dist)
+            step = min(dist, v * CYCLE_TIME, MAX_STEP_PER_CYCLE)
+            if step < 0.5:
+                step = 0.5
+
+            ux, uy = dx / dist, dy / dist
+            step_x = ux * step
+            step_y = uy * step
 
             target = cur.copy()
-            target[0] = cur[0] + dx
-            target[1] = cur[1] + dy
-            target[2:] = cur[2:]  # keep z, rx, ry, rz
+            target[0] = cur[0] + step_x
+            target[1] = cur[1] + step_y
+            target[2:] = cur[2:]   # keep z, rx, ry, rz
 
             # corner box clamp
-            target[0] = min(max(target[0], low[0]), high[0])
-            target[1] = min(max(target[1], low[1]), high[1])
+            if low is not None and high is not None:
+                target[0] = min(max(target[0], low[0]), high[0])
+                target[1] = min(max(target[1], low[1]), high[1])
 
             dx = target[0] - cur[0]
             dy = target[1] - cur[1]
@@ -315,66 +344,77 @@ def control_loop(robot, slot, px_per_mm, low, high, tool_length, dry, stop_event
             check_table([cur, target], tool_length)
 
             if not dry:
-                cmd = ("MovL(" + numbers(target)
-                       + f",User=0,Tool={TOOL},SpeedL={int(speed)},AccL={int(speed)})")
+                cmd = f"ServoP({numbers(target)})"
                 code, _ = robot.motion.send(cmd)
                 if code != "0":
-                    log.warning("MovL rejected: %s", code)
-                last_send = now
+                    log.warning("ServoP rejected: %s", code)
             else:
-                log.info("dry move x %+5.1f y %+5.1f mm  speed %3.0f%%  dist %4.1f mm",
-                         dx, dy, speed, dist)
+                log.info("dry servo step x %+5.1f y %+5.1f mm  dist %4.1f mm  v %4.0f mm/s",
+                         step_x, step_y, dist, v)
+
+            last_send = now
 
         except Refused as e:
             log.warning("refused: %s", e)
         except RobotError as e:
             log.warning("robot error: %s", e)
         except Exception:
-            log.exception("control loop error")
+            log.exception("servo stream error")
 
-    log.info("control loop stopped")
+        # --- sleep to hold cycle time ---
+        elapsed = time.perf_counter() - now
+        if elapsed < CYCLE_TIME:
+            time.sleep(CYCLE_TIME - elapsed)
 
-# ---------------- main ----------------
+    log.info("servo stream loop stopped")
+
+# ---------- main ----------
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     robot = Robot()
     print("  connecting ...")
     robot.connect()
-    print("  enabling (may take ~10 s if powered off) ...")
+    print("  enabling ...")
     robot.on()
     print("  ready. speed", robot.speed, "%")
 
+    # ---- scale + optional corner box (poses.json only if present) ----
     poses = load_poses()
     cam_map = poses.get("_cam")
-    if not cam_map or "A" not in cam_map:
-        raise RobotError("no _cam mapping. Run 'map' in lab_control_concise first")
-    if not all(f"corner{i}" in poses for i in range(1, 5)):
-        raise RobotError("save corner1..corner4 first")
+    mm_per_px = DEFAULT_MM_PER_PIXEL
+    if cam_map and "A" in cam_map:
+        A = np.array(cam_map["A"], float)
+        s = np.linalg.svd(A, compute_uv=False)
+        px_per_mm = float(s.mean())
+        mm_per_px = 1.0 / px_per_mm
+        print(f"  scale from _cam mapping: {mm_per_px:.4f} mm/px")
+    else:
+        print(f"  no _cam mapping. using default {mm_per_px:.4f} mm/px — tune with + / -")
 
-    px_per_mm = estimate_px_per_mm(cam_map)
-    pixels_to_mm = np.linalg.inv(np.array(cam_map["A"], float))
-    print(f"  estimated scale: {px_per_mm:.2f} px/mm")
-
-    corners = np.array([robot.pose(poses[f"corner{i}"]["joints"])[:2] for i in range(1, 5)])
-    low, high = corners.min(axis=0), corners.max(axis=0)
-    print(f"  corner box: x {low[0]:.0f}..{high[0]:.0f}, y {low[1]:.0f}..{high[1]:.0f}")
+    low = high = None
+    if all(f"corner{i}" in poses for i in range(1, 5)):
+        corners = np.array([robot.pose(poses[f"corner{i}"]["joints"])[:2] for i in range(1, 5)])
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        print(f"  corner box: x {low[0]:.0f}..{high[0]:.0f}, y {low[1]:.0f}..{high[1]:.0f}")
+    else:
+        print("  no corners saved: corner box disabled (table check still active)")
 
     home = np.array(robot.pose())
-    print(f"  home pose: {show(home)}")
+    print(f"  home pose: x {home[0]:.1f} y {home[1]:.1f} z {home[2]:.1f}")
 
-    dry = True              # start safe; press 'd' to toggle real moves
+    dry = True
     slot = CommandSlot()
     stop_event = threading.Event()
 
     ctrl = threading.Thread(
-        target=control_loop,
-        args=(robot, slot, px_per_mm, low, high, robot.tool_length, dry, stop_event),
+        target=servo_stream_loop,
+        args=(robot, slot, mm_per_px, low, high, robot.tool_length, dry, stop_event),
         daemon=True,
     )
     ctrl.start()
 
-    cam = Cam(CAMERA_INDEX, 640, 480, 30)
+    cam = Cam(CAMERA_INDEX, CAM_W, CAM_H, CAM_FPS)
     cam.start()
 
     finder = ColourFinder()
@@ -382,7 +422,8 @@ def main():
     trail = deque(maxlen=60)
     fps_times = deque(maxlen=30)
 
-    title = "smooth follow (click object | q quit | s save | r reset | d dry/live | c recenter)"
+    title = ("smooth ServoP follow | click object | q quit | s save | r reset | "
+             "d dry/live | c home | + - scale")
     cv2.namedWindow(title)
     frame_holder = [None]
 
@@ -393,8 +434,9 @@ def main():
     cv2.setMouseCallback(title, on_mouse)
 
     print("  controls: click object to teach colour")
-    print("            q quit   |   s save snapshot   |   r reset tracker")
-    print("            d toggle dry/live   |   c recenter home to current pose")
+    print("            q quit   |   s save   |   r reset   |   d toggle dry/live")
+    print("            c recenter home   |   + - adjust mm-per-pixel")
+
     try:
         while True:
             t0 = time.perf_counter()
@@ -419,13 +461,14 @@ def main():
 
             ref = pred if pred is not None else (pos if pos is not None else centre)
             err_vec = centre - ref
-            move_mm = pixels_to_mm @ err_vec
-            d_mm = float(math.hypot(*move_mm))
-            mv_speed = speed_ramp(d_mm) if d_mm > FOLLOW_DEADBAND / px_per_mm else 0.0
+            dist_px = float(math.hypot(*err_vec))
+            dist_mm = dist_px * mm_per_px
+            mv_speed = speed_ramp_mm_s(dist_mm) if dist_px > FOLLOW_DEADBAND_PX else 0.0
 
-            # send absolute target to arm (aims at predicted position)
+            # target in robot base frame = home + pixel offset converted to mm
+            move_mm = np.array([err_vec[0] * X_SIGN, err_vec[1] * Y_SIGN]) * mm_per_px
             target_xy = np.array([home[0] + move_mm[0], home[1] + move_mm[1]])
-            slot.put(target_xy, mv_speed)
+            slot.put(target_xy)
 
             # ---- draw ----
             view = frame.copy()
@@ -454,13 +497,14 @@ def main():
 
             mode_str = "DRY" if dry else "LIVE"
             put_text(view, f"fps {fps:5.1f}  loop {dt*1000:4.1f} ms  [{mode_str}]", (10, 28), (0, 255, 0))
-            put_text(view, f"error {np.linalg.norm(err_vec):6.1f} px  ~{d_mm:5.1f} mm  speed {mv_speed:3.0f}%",
+            put_text(view, f"error {dist_px:6.1f} px  ~{dist_mm:5.1f} mm  speed {mv_speed:5.0f} mm/s",
                      (10, 52), (0, 200, 255))
+            put_text(view, f"scale {mm_per_px:.4f} mm/px  ( + / - to tune )", (10, 76), (200, 200, 0))
             if finder.hsv is not None:
                 put_text(view, f"HSV ({finder.hsv[0]:.0f},{finder.hsv[1]:.0f},{finder.hsv[2]:.0f})",
-                         (10, 76), (200, 200, 0))
+                         (10, 100), (255, 200, 0))
             if vel is not None:
-                put_text(view, f"vel ({vel[0]:6.1f},{vel[1]:6.1f}) px/s", (10, 100), (255, 180, 0))
+                put_text(view, f"vel ({vel[0]:6.1f},{vel[1]:6.1f}) px/s", (10, 124), (255, 180, 0))
 
             cv2.imshow(title, view)
             key = cv2.waitKey(1) & 0xFF
@@ -484,7 +528,13 @@ def main():
                 print("  dry =", dry)
             elif key == ord("c"):
                 home = np.array(robot.pose())
-                print("  home set:", show(home))
+                print("  home set:", " ".join(f"{v:.1f}" for v in home))
+            elif key in (ord("+"), ord("=")):
+                mm_per_px += 0.01
+                print(f"  scale {mm_per_px:.4f} mm/px")
+            elif key == ord("-"):
+                mm_per_px = max(0.01, mm_per_px - 0.01)
+                print(f"  scale {mm_per_px:.4f} mm/px")
 
     except KeyboardInterrupt:
         pass
